@@ -2532,8 +2532,16 @@ function ChainState:connect_genesis()
   local msg = gen.coinbase_message
   -- 486604799 = 0x1d00ffff, LE = ff ff 00 1d
   local bits_le = "\xff\xff\x00\x1d"
-  -- scriptSig: 04 <bits_le> 01 04 <len> <message>
-  local script_sig = "\x04" .. bits_le .. "\x01\x04" .. string.char(#msg) .. msg
+  -- scriptSig: 04 <bits_le> 01 04 <push(message)>. CScript's push of a
+  -- message longer than 75 bytes is OP_PUSHDATA1 <len> <message>; testnet4's
+  -- 76-byte timestamp needs it (same encoding as HeaderChain:add_genesis).
+  local msg_push
+  if #msg > 75 then
+    msg_push = "\x4c" .. string.char(#msg) .. msg
+  else
+    msg_push = string.char(#msg) .. msg
+  end
+  local script_sig = "\x04" .. bits_le .. "\x01\x04" .. msg_push
 
   local coinbase_input = types.txin(
     types.outpoint(types.hash256_zero(), 0xFFFFFFFF),
