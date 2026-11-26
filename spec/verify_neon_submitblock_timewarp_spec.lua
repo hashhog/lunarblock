@@ -1,0 +1,185 @@
+-- spec/verify_neon_submitblock_timewarp_spec.lua
+--
+-- BIP-94 time-timewarp-attack on the tip-extending submitblock path (item
+-- verify-neon-lunarblock-findings, Neon finding 13).
+--
+-- Core v31.1 ContextualCheckBlockHeader (validation.cpp): when
+-- consensusParams.enforce_BIP94 (testnet4; regtest only with -test=bip94),
+-- a block at nHeight % 2016 == 0 whose nTime < pprev->nTime - MAX_TIMEWARP
+-- (600) is invalid, "time-timewarp-attack".  Every block goes through it,
+-- submitblock included (ProcessNewBlock -> AcceptBlock -> AcceptBlockHeader).
+--
+-- lunarblock master (076d240) checked it on the P2P header path
+-- (HeaderChain:accept_header) and the side-branch submitblock path, but the
+-- tip-extending submitblock arm checked only time-too-old before
+-- accept_block, so it connected a timewarp block Core rejects.
+--
+-- The network is regtest with enforce_bip94 = true: Core's -regtest
+-- -test=bip94, the same code path testnet4 runs with real difficulty.
+
+local types = require("lunarblock.types")
+local utxo = require("lunarblock.utxo")
+local consensus = require("lunarblock.consensus")
+local validation = require("lunarblock.validation")
+local script = require("lunarblock.script")
+local crypto = require("lunarblock.crypto")
+local mining = require("lunarblock.mining")
+local storage_mod = require("lunarblock.storage")
+local sync = require("lunarblock.sync")
+local serialize = require("lunarblock.serialize")
+local rpc_mod = require("lunarblock.rpc")
+local cjson = require("cjson")
+
+local SPK = script.make_p2pkh_script(string.rep("\x42", 20))
+local N = consensus.DIFFICULTY_ADJUSTMENT_INTERVAL   -- 2016
+local BASE = os.time() - (N + 50) * 600
+
+local function subsidy(h) return math.floor(5000000000 / (2 ^ math.floor(h / 150))) end
+
+local function net_with_bip94(on)
+  local net = {}
+  for k, v in pairs(consensus.networks.regtest) do net[k] = v end
+  net.enforce_bip94 = on
+  return net
+end
+
+local function simple_block(net, h, prev, ts)
+  local cb = types.transaction(1,
+    {types.txin(types.outpoint(types.hash256_zero(), 0xFFFFFFFF),
+                string.char(2, h % 256, math.floor(h / 256) % 256), 0xFFFFFFFF)},
+    {types.txout(subsidy(h), SPK)}, 0)
+  local merkle = crypto.compute_merkle_root({validation.compute_txid(cb)})
+  return types.block(types.block_header(0x20000000, prev, merkle, ts, net.pow_limit_bits, 0), {cb})
+end
+
+local function mined_block(net, h, prev, ts)
+  local wr = crypto.compute_merkle_root({types.hash256_zero()})
+  local commitment = crypto.hash256(wr.bytes .. string.rep("\0", 32))
+  local cb = mining.create_coinbase_tx(h, subsidy(h), "/tw/", commitment, SPK)
+  local merkle = crypto.compute_merkle_root({validation.compute_txid(cb)})
+  local blk = types.block(types.block_header(0x20000000, prev, merkle, ts, net.pow_limit_bits, 0), {cb})
+  assert(mining.mine_block(blk, 0x7FFFFFFF))
+  return blk
+end
+
+-- A chain of heights 0..N-1 (the tip is the last block of a retarget period;
+-- the next block, height N, is the first of the next period).  Connecting
+-- 2016 blocks takes minutes, so the chain is built once into a template
+-- datadir and every test gets its own copy: no test depends on another's
+-- verdict.  enforce_bip94 changes no block of the template (regtest does not
+-- retarget), so both networks below share it.
+local TEMPLATE = nil
+local function template()
+  if TEMPLATE then return TEMPLATE end
+  local net = net_with_bip94(false)
+  local t = { path = (os.getenv("TMPDIR") or "/tmp") .. "/lunarblock_vn_timewarp_tpl_"
+    .. os.time() .. "_" .. math.random(1e9), hashes = {} }
+  local db = storage_mod.open(t.path)
+  local cs = utxo.new_chain_state(db, net)
+  cs:init()
+  local prev = types.hash256_zero()
+  for h = 0, N - 1 do
+    local b = simple_block(net, h, prev, BASE + h * 600)
+    local bh = validation.compute_block_hash(b.header)
+    db.put_header(bh, b.header); db.put_block(bh, b); db.put_height_index(h, bh)
+    assert(cs:connect_block(b, h, bh, nil, nil, true))
+    t.hashes[h] = bh; prev = bh
+  end
+  db.close()
+  t.prev_hash, t.prev_ts = prev, BASE + (N - 1) * 600
+  TEMPLATE = t
+  return t
+end
+
+local function fixture(net)
+  local t = template()
+  local f = {}
+  f.path = (os.getenv("TMPDIR") or "/tmp") .. "/lunarblock_vn_timewarp_"
+    .. os.time() .. "_" .. math.random(1e9)
+  assert(os.execute("cp -r '" .. t.path .. "' '" .. f.path .. "'"))
+  f.db = storage_mod.open(f.path)
+  f.cs = utxo.new_chain_state(f.db, net)
+  f.cs:init()
+  assert.equal(N - 1, f.cs.tip_height)
+  f.hc = sync.new_header_chain(net, f.db)
+  f.hc:init()
+  local g = f.db.get_header(t.hashes[0])
+  f.hc.headers[types.hash256_hex(t.hashes[0])] =
+    {header = g, height = 0, total_work = f.hc:work_for_bits(g.bits)}
+  f.hc.height_to_hash[0] = types.hash256_hex(t.hashes[0])
+  for h = 1, N - 1 do assert(f.hc:add_mined_tip(f.db.get_header(t.hashes[h]), h)) end
+  f.prev_hash, f.prev_ts = t.prev_hash, t.prev_ts
+  f.rpc = rpc_mod.new({rpcport = 0, network = net, chain_state = f.cs,
+                       storage = f.db, header_chain = f.hc})
+  f.submit = function(blk)
+    return f.rpc.methods["submitblock"](f.rpc,
+      {mining.hex_encode(serialize.serialize_block(blk))})
+  end
+  return f
+end
+
+local function close(f)
+  if f and f.db then pcall(f.db.close) end
+  if f then os.execute("rm -rf '" .. f.path .. "'") end
+end
+
+describe("BIP94 timewarp on tip-extending submitblock (enforce_bip94 on)", function()
+  local NET = net_with_bip94(true)
+  local f
+  -- A fresh 2016-block chain per test: no test depends on another's verdict.
+  before_each(function() f = fixture(NET) end)
+  after_each(function() close(f) end)
+
+  -- prev - 1200 is above the MTP (prev - 3000), so not time-too-old, but
+  -- below prev - MAX_TIMEWARP (600).
+  it("control: the P2P header path rejects the header with time-timewarp-attack", function()
+    local blk = mined_block(NET, N, f.prev_hash, f.prev_ts - 1200)
+    local ok, err = f.hc:accept_header(blk.header)
+    assert.is_false(ok)
+    assert.equal("time-timewarp-attack", err)
+  end)
+
+  it("submitblock rejects a retarget-height block 1200 s before its parent", function()
+    local blk = mined_block(NET, N, f.prev_hash, f.prev_ts - 1200)
+    local res = f.submit(blk)
+    assert.equal("time-timewarp-attack", res)
+    assert.equal(N - 1, f.cs.tip_height)
+  end)
+
+  it("submitblock rejects it at 601 s before its parent (one past the limit)", function()
+    local blk = mined_block(NET, N, f.prev_hash, f.prev_ts - 601)
+    assert.equal("time-timewarp-attack", f.submit(blk))
+    assert.equal(N - 1, f.cs.tip_height)
+  end)
+
+  it("control: accepts the block at exactly 600 s before its parent", function()
+    local blk = mined_block(NET, N, f.prev_hash, f.prev_ts - 600)
+    assert.equal(cjson.null, f.submit(blk))
+    assert.equal(N, f.cs.tip_height)
+  end)
+
+  it("control: a non-retarget height is not timewarp-checked", function()
+    local first = mined_block(NET, N, f.prev_hash, f.prev_ts - 600)
+    assert.equal(cjson.null, f.submit(first))
+    -- height N + 1, 300 s before its parent, still above the MTP.
+    local blk = mined_block(NET, N + 1, f.cs.tip_hash, f.prev_ts - 600 - 300)
+    assert.equal(cjson.null, f.submit(blk))
+    assert.equal(N + 1, f.cs.tip_height)
+  end)
+end)
+
+describe("BIP94 timewarp on tip-extending submitblock (enforce_bip94 off)", function()
+  local NET = net_with_bip94(false)
+  local f
+  setup(function() f = fixture(NET) end)
+  teardown(function()
+    close(f)
+    if TEMPLATE then os.execute("rm -rf '" .. TEMPLATE.path .. "'") end
+  end)
+
+  it("control: plain regtest (no -test=bip94) accepts the same block, like Core", function()
+    local blk = mined_block(NET, N, f.prev_hash, f.prev_ts - 1200)
+    assert.equal(cjson.null, f.submit(blk))
+    assert.equal(N, f.cs.tip_height)
+  end)
+end)

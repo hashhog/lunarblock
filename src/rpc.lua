@@ -13591,6 +13591,22 @@ end
       if block.header.timestamp <= prev_mtp then
         return "time-too-old"
       end
+      -- BIP94 (enforce_bip94: testnet4): the first block of a retarget period
+      -- must not be more than MAX_TIMEWARP earlier than its parent.  Core
+      -- ContextualCheckBlockHeader runs it right after time-too-old, on every
+      -- block; the P2P header path (sync.lua) and the side-branch arm already
+      -- did, this tip-extending arm did not.
+      local net = rpc.chain_state.network or rpc.network
+      if net and net.enforce_bip94
+         and new_height % consensus.DIFFICULTY_ADJUSTMENT_INTERVAL == 0 then
+        local parent = rpc.storage.get_header(rpc.chain_state.tip_hash)
+        if not parent then
+          return "inconclusive"
+        end
+        if block.header.timestamp < parent.timestamp - consensus.MAX_TIMEWARP then
+          return "time-timewarp-attack"
+        end
+      end
     end
 
     -- Route through accept_block (unified pipeline: check_block with correct
