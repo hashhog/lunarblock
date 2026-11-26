@@ -4336,9 +4336,29 @@ local function compute_mtp_from_storage(storage, tip_hash)
 end
 M.compute_mtp_from_storage = compute_mtp_from_storage
 
---- get_block_mtp(h) for BIP-68: MTP of the active-chain block AT height h,
---- via the height index.  nil + reason (fail closed) if not computable.
-function M.make_get_block_mtp(storage_ref)
+--- get_block_mtp(h) for BIP-68: MTP of the active-chain block AT height h.
+--- nil + reason (fail closed) if not computable.
+---
+--- With `chain_state`, the block at h is resolved along the ancestry of the
+--- chain_state tip (ChainState:active_hash_at), which is the parent of the
+--- block being connected: Core's CalculateSequenceLocks uses
+--- block.GetAncestor(nCoinHeight - 1).  The persisted height index is NOT
+--- that ancestry: HeaderChain:accept_header re-points it along a heavier
+--- header-only fork before any of that fork's bodies arrive, so a block that
+--- extends the active tip (submitblock, generate*) would have read the other
+--- fork's MTP.  Without `chain_state` the height index is used (callers that
+--- have no chainstate, e.g. snapshot tooling).
+function M.make_get_block_mtp(storage_ref, chain_state)
+  if chain_state then
+    return function(h)
+      local h_hash = chain_state:active_hash_at(h)
+      if not h_hash then
+        return nil, string.format("%s: no active-chain block at height %d",
+          validation.MISSING_ANCESTOR, h)
+      end
+      return compute_mtp_from_storage(storage_ref, h_hash)
+    end
+  end
   return function(h)
     -- Look up the block hash at height h from the height index.
     local h_key = string.char(
@@ -4566,7 +4586,9 @@ function ChainState:accept_block(block, height, block_hash, opts)
     -- BIP-68 calls this for the block that confirmed each input's UTXO.
     -- We walk storage to find the block hash at height h, then compute
     -- its 11-block MTP window.
-    get_block_mtp = M.make_get_block_mtp(self.storage)
+    -- Resolved along self.tip_hash's ancestry (the block's own), not the
+    -- height index, which a heavier header-only fork may have re-pointed.
+    get_block_mtp = M.make_get_block_mtp(self.storage, self)
   end
 
   -- Stage 3: contextual validation + UTXO mutations.
