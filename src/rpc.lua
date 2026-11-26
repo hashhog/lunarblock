@@ -8333,6 +8333,29 @@ end
     }))
   end
 
+  -- accept_block for a block the node mined itself (generateblock,
+  -- generatetoaddress).  A failed connect leaves the spends and adds of the
+  -- txs before the failing one in the coin cache; accept_block's contract is
+  -- that the caller discards them (utxo.lua), as submitblock and the P2P path
+  -- do.  Without the discard a rejected generateblock left real coins spent
+  -- and phantom outputs present in the cache, and the next successful block's
+  -- flush wrote both to the chainstate.  Core: TestBlockValidity runs on a
+  -- throwaway CCoinsViewCache, so a rejected block changes nothing.
+  local function accept_mined_block(rpc, block, height, block_hash, opts)
+    local pc, ok, err = pcall(rpc.chain_state.accept_block, rpc.chain_state,
+      block, height, block_hash, opts)
+    if pc and ok then
+      return true
+    end
+    if rpc.chain_state.coin_view then
+      rpc.chain_state.coin_view:discard_dirty()
+    end
+    if not pc then
+      error(ok, 0)
+    end
+    return nil, err
+  end
+
   -- generateblock <output> <transactions> [<submit>] -- regtest only.
   -- Bitcoin Core: src/rpc/mining.cpp::generateblock.  Mines a block
   -- containing the listed transactions (or txids referencing already-in
@@ -8545,7 +8568,7 @@ end
       -- Route through accept_block: adds check_block (PoW, merkle, weight,
       -- BIP-34) and correct MTP computation for IsFinalTx / BIP-68.
       -- Pre-refactor this path called connect_block with nil MTP args.
-      local ok, err = rpc.chain_state:accept_block(
+      local ok, err = accept_mined_block(rpc,
         block, new_height, block_hash, {
           skip_scripts    = false,
           nosync          = false,
@@ -8700,7 +8723,7 @@ end
           gen_bh_work, gen_bh_height
         )
       end
-      local ok, err = rpc.chain_state:accept_block(block, new_height, block_hash, {
+      local ok, err = accept_mined_block(rpc, block, new_height, block_hash, {
         skip_scripts    = gen_skip_scripts,
         nosync          = false,
         caller_batch_fn = store_batch_fn,
