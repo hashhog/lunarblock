@@ -161,8 +161,9 @@ describe("BIP94 timewarp on tip-extending submitblock (enforce_bip94 on)", funct
   it("control: a non-retarget height is not timewarp-checked", function()
     local first = mined_block(NET, N, f.prev_hash, f.prev_ts - 600)
     assert.equal(cjson.null, f.submit(first))
-    -- height N + 1, 300 s before its parent, still above the MTP.
-    local blk = mined_block(NET, N + 1, f.cs.tip_hash, f.prev_ts - 600 - 300)
+    -- height N + 1, 1200 s before its parent (> MAX_TIMEWARP = 600 s), still
+    -- 600 s above MTP (prev - 2400): exercises the height % 2016 == 0 guard.
+    local blk = mined_block(NET, N + 1, f.cs.tip_hash, f.prev_ts - 600 - 1200)
     assert.equal(cjson.null, f.submit(blk))
     assert.equal(N + 1, f.cs.tip_height)
   end)
@@ -174,7 +175,10 @@ describe("BIP94 timewarp on tip-extending submitblock (enforce_bip94 off)", func
   setup(function() f = fixture(NET) end)
   teardown(function()
     close(f)
-    if TEMPLATE then os.execute("rm -rf '" .. TEMPLATE.path .. "'") end
+    if TEMPLATE then
+      os.execute("rm -rf '" .. TEMPLATE.path .. "'")
+      TEMPLATE = nil
+    end
   end)
 
   it("control: plain regtest (no -test=bip94) accepts the same block, like Core", function()
