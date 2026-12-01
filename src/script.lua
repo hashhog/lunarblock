@@ -1161,8 +1161,8 @@ M.p2pkh_fastpath_hits = 0
 -- execute_script on the same bytes: HASH160 mismatch throws
 -- OP_EQUALVERIFY (same as the generic EQUALVERIFY handler);
 -- CHECKSIG encoding / NULLFAIL return nil, err; extra stack items
--- below (sig, pubkey) are preserved; DUP of a 1000-item stack hits
--- STACK_SIZE. Used by native P2PKH and by BIP141's synthetic P2WPKH
+-- below (sig, pubkey) are preserved; a stack of 999 or more items hits
+-- STACK_SIZE (Core's peak is #stack + 2). Used by native P2PKH and by BIP141's synthetic P2WPKH
 -- script — the 900k connect_block hot path.
 local function execute_p2pkh_template(script_bytes, stack, flags, checker)
   M.p2pkh_fastpath_hits = M.p2pkh_fastpath_hits + 1
@@ -1173,9 +1173,11 @@ local function execute_p2pkh_template(script_bytes, stack, flags, checker)
   local pubkey = stack[#stack]
   assert(#pubkey <= MAX_SCRIPT_ELEMENT_SIZE, "element too large")
 
-  -- After DUP, stack+altstack would be #stack+1 (altstack is empty at
-  -- the start of execute_script). MAX_STACK_SIZE is 1000.
-  if #stack >= MAX_STACK_SIZE then
+  -- Core checks stack+altstack > MAX_STACK_SIZE after every opcode; the
+  -- altstack is empty at the start of execute_script. The template peaks
+  -- at #stack + 2 after the <20> push (DUP +1, HASH160 0, push +1), so a
+  -- 999-item stack fails there with STACK_SIZE, before OP_EQUALVERIFY.
+  if #stack + 2 > MAX_STACK_SIZE then
     return nil, "STACK_SIZE"
   end
 
