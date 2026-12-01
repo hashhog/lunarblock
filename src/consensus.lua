@@ -2153,11 +2153,42 @@ function M.make_assumevalid_callbacks(network, header_chain)
   --   a) height <= assumevalid_height
   --   b) the canonical chain's block at `height` IS this block
   --      (i.e. height_to_hash[height] == block_hash_hex)
+  --
+  -- Core: pindexAssumeValid->GetAncestor(pindex->nHeight) == pindex, the
+  -- assumevalid block's OWN ancestry.  height_to_hash is the best header
+  -- chain's ancestry, so it answers that only while the assumevalid block is
+  -- on the best header chain.  When it is not (it sits on a side branch and
+  -- the best chain forked below it), walk its parents instead; otherwise every
+  -- best-chain block up to av_height would skip its scripts.  The walk is
+  -- memoized from the assumevalid block down, so blocks connected in height
+  -- order cost one pass in total.
+  local side_walk = nil   -- {av = hex, cur_hex, cur, at = {[height] = hex}}
+  local function av_ancestor_at(height)
+    if not side_walk or side_walk.av ~= av_hash then
+      side_walk = { av = av_hash, cur_hex = av_hash,
+                    cur = header_chain.headers[av_hash], at = {} }
+    end
+    local w = side_walk
+    local hit = w.at[height]
+    if hit then return hit end
+    local types = require("lunarblock.types")
+    while w.cur and w.cur.height >= height do
+      w.at[w.cur.height] = w.cur_hex
+      if w.cur.height == height or not w.cur.header then break end
+      w.cur_hex = types.hash256_hex(w.cur.header.prev_hash)
+      w.cur = header_chain.headers[w.cur_hex]
+    end
+    return w.at[height]
+  end
+
   local function is_ancestor_of_assumevalid(height, hash_hex)
     local av_height = get_av_height()
     if not av_height then return false end
     if height > av_height then return false end
-    return header_chain.height_to_hash[height] == hash_hex
+    if header_chain.height_to_hash[av_height] == av_hash then
+      return header_chain.height_to_hash[height] == hash_hex
+    end
+    return av_ancestor_at(height) == hash_hex
   end
 
   -- Condition 4 callback: is this block on the best known header chain?
