@@ -17,8 +17,10 @@
 -- The network is regtest with enforce_bip94 = true: Core's -regtest
 -- -test=bip94, the same code path testnet4 runs with real difficulty.
 
+local ffi = require("ffi")
 local types = require("lunarblock.types")
 local utxo = require("lunarblock.utxo")
+local fault = require("lunarblock.fault")
 local consensus = require("lunarblock.consensus")
 local validation = require("lunarblock.validation")
 local script = require("lunarblock.script")
@@ -29,6 +31,53 @@ local sync = require("lunarblock.sync")
 local serialize = require("lunarblock.serialize")
 local rpc_mod = require("lunarblock.rpc")
 local cjson = require("cjson")
+
+-- Connecting 2016 blocks into a fresh RocksDB instance (default max_open_files
+-- = -1) opens hundreds of SST handles while earlier specs in the same busted
+-- process may still have un-GC'd RocksDB handles. Under the default 1024 soft
+-- FD ceiling (systemd / bwrap), RocksDB hits EMFILE ("Too many open files"),
+-- latches the process-wide fault latch (src/utxo.lua), and cascades across
+-- subsequent specs. Raise RLIMIT_NOFILE soft ceiling up to 65536 (clamped to
+-- rlim_max) on Linux x86_64 before opening any RocksDB handle.
+local MIN_NOFILE = 65536
+local RLIMIT_NOFILE = 7
+
+local function get_nofile_rlimit()
+  if ffi.os ~= "Linux" or ffi.arch ~= "x64" then return nil end
+  local ok, cur, max = pcall(function()
+    pcall(ffi.cdef, [[
+      struct rlimit { unsigned long rlim_cur; unsigned long rlim_max; };
+      int getrlimit(int resource, struct rlimit *rlim);
+      int setrlimit(int resource, const struct rlimit *rlim);
+    ]])
+    local rl = ffi.new("struct rlimit")
+    if ffi.C.getrlimit(RLIMIT_NOFILE, rl) ~= 0 then return nil end
+    return tonumber(rl.rlim_cur), tonumber(rl.rlim_max)
+  end)
+  if not ok then return nil end
+  return cur, max
+end
+
+local function ensure_nofile_limit(target)
+  if ffi.os ~= "Linux" or ffi.arch ~= "x64" then return end
+  pcall(function()
+    pcall(ffi.cdef, [[
+      struct rlimit { unsigned long rlim_cur; unsigned long rlim_max; };
+      int getrlimit(int resource, struct rlimit *rlim);
+      int setrlimit(int resource, const struct rlimit *rlim);
+    ]])
+    local rl = ffi.new("struct rlimit")
+    if ffi.C.getrlimit(RLIMIT_NOFILE, rl) ~= 0 then return end
+    local target_u = ffi.cast("unsigned long", target)
+    if rl.rlim_cur < target_u and rl.rlim_max > rl.rlim_cur then
+      -- Preserve rl.rlim_max verbatim (avoiding double precision loss on RLIM_INFINITY).
+      rl.rlim_cur = (rl.rlim_max < target_u) and rl.rlim_max or target_u
+      ffi.C.setrlimit(RLIMIT_NOFILE, rl)
+    end
+  end)
+end
+
+ensure_nofile_limit(MIN_NOFILE)
 
 local SPK = script.make_p2pkh_script(string.rep("\x42", 20))
 local N = consensus.DIFFICULTY_ADJUSTMENT_INTERVAL   -- 2016
@@ -71,24 +120,44 @@ end
 local TEMPLATE = nil
 local function template()
   if TEMPLATE then return TEMPLATE end
+  -- Release any un-GC'd RocksDB handles from earlier specs before opening
+  -- a 2016-block DB.
+  collectgarbage("collect")
+  collectgarbage("collect")
   local net = net_with_bip94(false)
   local t = { path = (os.getenv("TMPDIR") or "/tmp") .. "/lunarblock_vn_timewarp_tpl_"
     .. os.time() .. "_" .. math.random(1e9), hashes = {} }
-  local db = storage_mod.open(t.path)
-  local cs = utxo.new_chain_state(db, net)
-  cs:init()
-  local prev = types.hash256_zero()
-  for h = 0, N - 1 do
-    local b = simple_block(net, h, prev, BASE + h * 600)
-    local bh = validation.compute_block_hash(b.header)
-    db.put_header(bh, b.header); db.put_block(bh, b); db.put_height_index(h, bh)
-    assert(cs:connect_block(b, h, bh, nil, nil, true))
-    t.hashes[h] = bh; prev = bh
+  local db = nil
+  local ok, err = pcall(function()
+    db = storage_mod.open(t.path)
+    local cs = utxo.new_chain_state(db, net)
+    cs:init()
+    local prev = types.hash256_zero()
+    for h = 0, N - 1 do
+      local b = simple_block(net, h, prev, BASE + h * 600)
+      local bh = validation.compute_block_hash(b.header)
+      db.put_header(bh, b.header); db.put_block(bh, b); db.put_height_index(h, bh)
+      assert(cs:connect_block(b, h, bh, nil, nil, true))
+      t.hashes[h] = bh; prev = bh
+    end
+    db.close()
+    db = nil
+    t.prev_hash, t.prev_ts = prev, BASE + (N - 1) * 600
+  end)
+  if not ok then
+    if db then pcall(db.close) end
+    os.execute("rm -rf '" .. t.path .. "'")
+    error(err, 0)
   end
-  db.close()
-  t.prev_hash, t.prev_ts = prev, BASE + (N - 1) * 600
   TEMPLATE = t
   return t
+end
+
+local function close(f)
+  if f and f.db then pcall(f.db.close) end
+  if f and f.path then os.execute("rm -rf '" .. f.path .. "'") end
+  collectgarbage("collect")
+  collectgarbage("collect")
 end
 
 local function fixture(net)
@@ -96,31 +165,32 @@ local function fixture(net)
   local f = {}
   f.path = (os.getenv("TMPDIR") or "/tmp") .. "/lunarblock_vn_timewarp_"
     .. os.time() .. "_" .. math.random(1e9)
-  assert(os.execute("cp -r '" .. t.path .. "' '" .. f.path .. "'"))
-  f.db = storage_mod.open(f.path)
-  f.cs = utxo.new_chain_state(f.db, net)
-  f.cs:init()
-  assert.equal(N - 1, f.cs.tip_height)
-  f.hc = sync.new_header_chain(net, f.db)
-  f.hc:init()
-  local g = f.db.get_header(t.hashes[0])
-  f.hc.headers[types.hash256_hex(t.hashes[0])] =
-    {header = g, height = 0, total_work = f.hc:work_for_bits(g.bits)}
-  f.hc.height_to_hash[0] = types.hash256_hex(t.hashes[0])
-  for h = 1, N - 1 do assert(f.hc:add_mined_tip(f.db.get_header(t.hashes[h]), h)) end
-  f.prev_hash, f.prev_ts = t.prev_hash, t.prev_ts
-  f.rpc = rpc_mod.new({rpcport = 0, network = net, chain_state = f.cs,
-                       storage = f.db, header_chain = f.hc})
-  f.submit = function(blk)
-    return f.rpc.methods["submitblock"](f.rpc,
-      {mining.hex_encode(serialize.serialize_block(blk))})
+  local ok, err = pcall(function()
+    assert(os.execute("cp -r '" .. t.path .. "' '" .. f.path .. "'"))
+    f.db = storage_mod.open(f.path)
+    f.cs = utxo.new_chain_state(f.db, net)
+    f.cs:init()
+    assert.equal(N - 1, f.cs.tip_height)
+    f.hc = sync.new_header_chain(net, f.db)
+    f.hc:init()
+    local g = f.db.get_header(t.hashes[0])
+    f.hc.headers[types.hash256_hex(t.hashes[0])] =
+      {header = g, height = 0, total_work = f.hc:work_for_bits(g.bits)}
+    f.hc.height_to_hash[0] = types.hash256_hex(t.hashes[0])
+    for h = 1, N - 1 do assert(f.hc:add_mined_tip(f.db.get_header(t.hashes[h]), h)) end
+    f.prev_hash, f.prev_ts = t.prev_hash, t.prev_ts
+    f.rpc = rpc_mod.new({rpcport = 0, network = net, chain_state = f.cs,
+                         storage = f.db, header_chain = f.hc})
+    f.submit = function(blk)
+      return f.rpc.methods["submitblock"](f.rpc,
+        {mining.hex_encode(serialize.serialize_block(blk))})
+    end
+  end)
+  if not ok then
+    close(f)
+    error(err, 0)
   end
   return f
-end
-
-local function close(f)
-  if f and f.db then pcall(f.db.close) end
-  if f then os.execute("rm -rf '" .. f.path .. "'") end
 end
 
 describe("BIP94 timewarp on tip-extending submitblock (enforce_bip94 on)", function()
@@ -185,5 +255,24 @@ describe("BIP94 timewarp on tip-extending submitblock (enforce_bip94 off)", func
     local blk = mined_block(NET, N, f.prev_hash, f.prev_ts - 1200)
     assert.equal(cjson.null, f.submit(blk))
     assert.equal(N, f.cs.tip_height)
+  end)
+end)
+
+describe("BIP94 timewarp suite FD hygiene and fault latch", function()
+  it("raises soft RLIMIT_NOFILE on Linux and leaves fault latch clear after running", function()
+    if ffi.os == "Linux" and ffi.arch == "x64" then
+      local cur, max = get_nofile_rlimit()
+      assert.is_number(cur)
+      assert.is_number(max)
+      if max >= MIN_NOFILE then
+        assert.is_true(cur >= MIN_NOFILE,
+          string.format("expected soft RLIMIT_NOFILE >= %d, got %d (max %d)",
+            MIN_NOFILE, cur, max))
+      else
+        assert.equal(max, cur)
+      end
+    end
+    assert.is_false(fault.is_latched(),
+      "process-wide fault latch must remain clear: " .. tostring(fault.reason()))
   end)
 end)
