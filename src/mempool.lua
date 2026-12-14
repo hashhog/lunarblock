@@ -1322,10 +1322,17 @@ end
 
 function M.mempool_entry(tx, txid, fee, vsize, height, time, adjusted_weight)
   local tx_weight = validation.get_tx_weight(tx)
+  local wtxid = validation.compute_wtxid(tx)
+  local tx_size = #serialize.serialize_transaction(tx, true)
+  -- Drop duplicate cached raw serialization blobs (e.g. from block/reorg decode)
+  -- so long-lived mempool entries do not pin 2x serialized copies in the Lua heap.
+  -- Keep _cached_txid / _cached_wtxid (32-byte hashes).
+  tx._cached_base_data = nil
+  tx._cached_witness_data = nil
   return {
     tx = tx,
     txid = txid,               -- hash256
-    wtxid = validation.compute_wtxid(tx),
+    wtxid = wtxid,
     fee = fee,                  -- satoshis (base fee, never mutated)
     -- Core CTxMemPoolEntry::m_modified_fee — starts at nFee, bumped by
     -- prioritisetransaction.  GetModifiedFee() returns this.  Kept in sync by
@@ -1341,7 +1348,7 @@ function M.mempool_entry(tx, txid, fee, vsize, height, time, adjusted_weight)
     -- back to the raw weight when the caller has no sigop cost to hand; the
     -- production caller (Mempool:accept_transaction) always passes the real one.
     adjusted_weight = adjusted_weight or tx_weight,
-    size = #serialize.serialize_transaction(tx, true),
+    size = tx_size,
     usage = M.tx_dynamic_usage(tx),  -- see the memory-usage model above
     fee_rate = fee / vsize,     -- sat/vB
     height = height,            -- block height when added
@@ -2597,6 +2604,12 @@ function Mempool:remove_transaction(txid_hex, reason)
   if entry.wtxid and self.wtxid_index then
     local wtxid_hex = types.hash256_hex(entry.wtxid)
     if self.wtxid_index[wtxid_hex] == txid_hex then self.wtxid_index[wtxid_hex] = nil end
+  end
+  -- Release sparse LuaJIT hash backing arrays once the pool empties.
+  if self.tx_count == 0 then
+    self.entries = {}
+    self.wtxid_index = {}
+    self.outpoint_to_tx = {}
   end
 
   -- Cluster mempool: drop the node and split what is left of its cluster

@@ -1067,7 +1067,22 @@ M.parse_args = parse_args
 -- Main entry point
 --------------------------------------------------------------------------------
 
+-- Incremental LuaJIT GC tuning for steady-state mainnet tip-following.
+-- LuaJIT defaults to pause=200 (wait until heap doubles) and stepmul=200; on a
+-- multi-GiB live heap (headers + mempool + addrman) that allows multi-day,
+-- multi-GiB dead-heap ramps between sweeps. Tightening pause to 115 (+15% live
+-- threshold) and stepmul to 300 keeps dead-heap overhead bounded without any
+-- stop-the-world collectgarbage("collect") stalls.
+M.GC_PAUSE = 115
+M.GC_STEPMUL = 300
+
+function M.configure_gc()
+  collectgarbage("setpause", M.GC_PAUSE)
+  collectgarbage("setstepmul", M.GC_STEPMUL)
+end
+
 local function main()
+  M.configure_gc()
   local socket = require("socket")
   local args = parse_args(arg)
 
@@ -1343,7 +1358,7 @@ local function main()
 
   -- Initialize chain state
   io.stdout:write("Initializing chain state...\n"); io.stdout:flush()
-  local chain_state = utxo_mod.new_chain_state(db, network)
+  local chain_state = utxo_mod.new_chain_state(db, network, { dbcache = args.dbcache })
 
   -- Tip-change notifier for the wait-family RPCs (waitfornewblock /
   -- waitforblock / waitforblockheight).  Mirrors Bitcoin Core's WaitTipChanged
@@ -3846,6 +3861,10 @@ local function main()
     -- Periodic status update
     local now = socket.gettime()
     if now - last_status > 60 then
+      -- Bounded incremental GC step during periodic housekeeping so dead
+      -- allocations drain steadily even during quiet intervals between blocks
+      -- (never a stop-the-world collectgarbage("collect")).
+      collectgarbage("step", 200)
       local peers = peer_manager:get_established_peers()
       print(string.format("[%s] Height: %d | Headers: %d | Peers: %d | Mempool: %d txs (%d bytes) | Pending: %d (%d bytes / %d cap) | Inflight: %d",
         os.date("%Y-%m-%d %H:%M:%S"),
