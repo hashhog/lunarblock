@@ -16523,6 +16523,9 @@ function RPCServer:drain_deferred_waits()
       local result = {hash = display, height = height}
       w.result = result
       if not self._completed_waits then self._completed_waits = {} end
+      while #self._completed_waits >= 64 do
+        table.remove(self._completed_waits, 1)
+      end
       self._completed_waits[#self._completed_waits + 1] = result
       if w.client then
         local body = cjson.encode({

@@ -164,6 +164,15 @@ end
 -- @param height New best block height
 function FeeEstimator:on_block(height)
   self.best_height = height
+  -- Prune stale unconfirmed tracking entries older than max_target * 16
+  -- (~16 days at default max_target=144, safely beyond 14-day mempool expiry)
+  -- so orphaned entries cannot accumulate unboundedly across long uptimes.
+  local max_age = self.max_target * 16
+  for txid_hex, info in pairs(self.unconfirmed) do
+    if height - (info.entry_height or height) > max_age then
+      self.unconfirmed[txid_hex] = nil
+    end
+  end
   -- Apply decay to all buckets (both success and failure data)
   for t = 1, self.max_target do
     for b = 1, M.BUCKET_COUNT do

@@ -77,6 +77,13 @@ M.ADDRMAN = {
   NEW_BUCKETS_PER_ADDRESS = 8,
 }
 
+-- Steady-state bounds for auxiliary peer address / fallback maps.
+-- Addrman itself holds at most (256 + 64) * 64 = 20,480 entries; capping
+-- known_addresses at 32,768 leaves headroom for overlay (Tor/I2P/CJDNS)
+-- entries while preventing unbounded growth under sustained addr/addrv2 gossip.
+M.MAX_KNOWN_ADDRESSES = 32768
+M.MAX_V1_ONLY_ADDRS = 4096
+
 --------------------------------------------------------------------------------
 -- Stale Tip Detection & Eviction Constants
 -- Reference: Bitcoin Core net_processing.cpp
@@ -558,6 +565,9 @@ function M.new(network, storage, config)
   -- per-peer counters.
   self.totals = { bytes_recv = 0, bytes_sent = 0 }
   self.known_addresses = {}    -- ip:port -> {ip, port, services, timestamp, attempts, last_try}
+  self.max_known_addresses = config.max_known_addresses or M.MAX_KNOWN_ADDRESSES
+  self._known_address_count = 0
+  self._known_addresses_ref = self.known_addresses
   self.banned = {}             -- ip -> ban_until_timestamp
   self.our_nonces = {}         -- set of nonces we've used (detect self-connect)
   -- Manual peers (addnode <ip> add).  Keyed by "ip:port" with
@@ -631,6 +641,9 @@ function M.new(network, storage, config)
   -- support is eventually re-probed.  See restart.log 2026-05-27 for
   -- the 14-hour h=0 IBD stall this addresses.
   self.v1_only_addrs = {}      -- "ip:port" -> timestamp of last v2 failure
+  self.max_v1_only_addrs = config.max_v1_only_addrs or M.MAX_V1_ONLY_ADDRS
+  self._v1_only_count = 0
+  self._v1_only_ref = self.v1_only_addrs
   self.V2_RETRY_AFTER = 24 * 3600  -- 24h before re-trying v2 on a v1-only addr
 
   -- Self-address advertisement (see the "Self-address advertisement" section).
@@ -2357,15 +2370,14 @@ function PeerManager:discover_from_dns()
         if addr.family == "inet" and _is_routable(addr.addr) then
           local port = self.network.default_port or self.network.port or 8333
           local key = addr.addr .. ":" .. port
-          if not self.known_addresses[key] then
-            self.known_addresses[key] = {
-              ip = addr.addr,
-              port = port,
-              services = p2p.SERVICES.NODE_NETWORK,
-              timestamp = os.time(),
-              attempts = 0,
-              last_try = 0,
-            }
+          if self:_store_known_address(key, {
+            ip = addr.addr,
+            port = port,
+            services = p2p.SERVICES.NODE_NETWORK,
+            timestamp = os.time(),
+            attempts = 0,
+            last_try = 0,
+          }) then
             count = count + 1
             -- Also add to address manager new table
             self:_add_to_new(addr.addr, port, p2p.SERVICES.NODE_NETWORK, os.time(), "dns")
@@ -2381,6 +2393,124 @@ end
 -- Known Address Management
 --------------------------------------------------------------------------------
 
+--- Synchronize the tracked known_addresses count if the table was replaced
+-- directly (e.g. by tests resetting `pm.known_addresses = {}`).
+function PeerManager:_sync_known_address_count()
+  if self._known_addresses_ref ~= self.known_addresses then
+    local n = 0
+    for _ in pairs(self.known_addresses) do n = n + 1 end
+    self._known_address_count = n
+    self._known_addresses_ref = self.known_addresses
+  end
+end
+
+--- Insert a new entry into known_addresses while enforcing max_known_addresses.
+-- When full, evicts the oldest 25% of entries by timestamp into a fresh table
+-- so LuaJIT also releases any oversized hash backing array.
+-- @param key string: "ip:port" or "addr_str:port"
+-- @param entry table: address metadata table
+-- @return boolean: true if inserted (new key), false if already present
+function PeerManager:_store_known_address(key, entry)
+  self:_sync_known_address_count()
+  if self.known_addresses[key] then
+    return false
+  end
+  local cap = self.max_known_addresses or M.MAX_KNOWN_ADDRESSES
+  if cap > 0 and self._known_address_count >= cap then
+    -- Recount in case callers inserted keys directly into known_addresses.
+    local items = {}
+    for k, v in pairs(self.known_addresses) do
+      items[#items + 1] = { key = k, val = v, ts = (v and v.timestamp) or 0 }
+    end
+    self._known_address_count = #items
+    if self._known_address_count >= cap then
+      table.sort(items, function(a, b) return a.ts > b.ts end)
+      local keep = math.max(0, math.min(cap - 1, math.floor(cap * 3 / 4)))
+      local fresh = {}
+      for i = 1, keep do
+        fresh[items[i].key] = items[i].val
+      end
+      self.known_addresses = fresh
+      self._known_addresses_ref = fresh
+      self._known_address_count = keep
+    end
+  end
+  self.known_addresses[key] = entry
+  self._known_address_count = self._known_address_count + 1
+  return true
+end
+
+--- Sweep expired entries from v1_only_addrs and enforce max_v1_only_addrs.
+-- Rebuilds the table when pruning so LuaJIT releases sparse hash slots.
+-- @param now number|nil: unix timestamp (defaults to os.time())
+function PeerManager:cleanup_v1_only_addrs(now)
+  now = now or os.time()
+  local retry_after = self.V2_RETRY_AFTER or (24 * 3600)
+  local cap = self.max_v1_only_addrs or M.MAX_V1_ONLY_ADDRS
+  local live = {}
+  local expired_any = false
+  for k, ts in pairs(self.v1_only_addrs) do
+    if now - ts < retry_after then
+      live[#live + 1] = { key = k, ts = ts }
+    else
+      expired_any = true
+    end
+  end
+  if expired_any or #live > cap then
+    if #live > cap then
+      table.sort(live, function(a, b) return a.ts > b.ts end)
+    end
+    local keep = math.min(#live, cap)
+    local fresh = {}
+    for i = 1, keep do
+      fresh[live[i].key] = live[i].ts
+    end
+    self.v1_only_addrs = fresh
+    self._v1_only_ref = fresh
+    self._v1_only_count = keep
+  else
+    self._v1_only_ref = self.v1_only_addrs
+    self._v1_only_count = #live
+  end
+end
+
+--- Record a peer address in v1_only_addrs while enforcing max_v1_only_addrs.
+-- @param key string: "ip:port"
+-- @param now number|nil: unix timestamp (defaults to os.time())
+function PeerManager:_mark_v1_only(key, now)
+  now = now or os.time()
+  if self._v1_only_ref ~= self.v1_only_addrs then
+    local n = 0
+    for _ in pairs(self.v1_only_addrs) do n = n + 1 end
+    self._v1_only_count = n
+    self._v1_only_ref = self.v1_only_addrs
+  end
+  local existed = self.v1_only_addrs[key] ~= nil
+  local cap = self.max_v1_only_addrs or M.MAX_V1_ONLY_ADDRS
+  if not existed and cap > 0 and self._v1_only_count >= cap then
+    self:cleanup_v1_only_addrs(now)
+    if self._v1_only_count >= cap then
+      local items = {}
+      for k, ts in pairs(self.v1_only_addrs) do
+        items[#items + 1] = { key = k, ts = ts }
+      end
+      table.sort(items, function(a, b) return a.ts > b.ts end)
+      local keep = math.max(0, math.min(cap - 1, math.floor(cap * 3 / 4)))
+      local fresh = {}
+      for i = 1, keep do
+        fresh[items[i].key] = items[i].ts
+      end
+      self.v1_only_addrs = fresh
+      self._v1_only_ref = fresh
+      self._v1_only_count = keep
+    end
+  end
+  self.v1_only_addrs[key] = now
+  if not existed then
+    self._v1_only_count = self._v1_only_count + 1
+  end
+end
+
 --- Add a known address to the pool.
 -- @param ip string: IP address
 -- @param port number: port number
@@ -2391,18 +2521,14 @@ function PeerManager:add_known_address(ip, port, services, timestamp)
   -- Same gate as _add_to_new (Core AddSingle refuses !IsRoutable()).
   if not _is_routable(ip) then return false end
   local key = ip .. ":" .. port
-  if self.known_addresses[key] then
-    return false
-  end
-  self.known_addresses[key] = {
+  return self:_store_known_address(key, {
     ip = ip,
     port = port,
     services = services or p2p.SERVICES.NODE_NETWORK,
     timestamp = timestamp or os.time(),
     attempts = 0,
     last_try = 0,
-  }
-  return true
+  })
 end
 
 --- Get the count of known addresses.
@@ -2580,6 +2706,9 @@ function PeerManager:connect_peer(ip, port, skip_diversity, use_v2_override, is_
       else
         -- Soft-expire: drop the marker and try v2 again.
         self.v1_only_addrs[key] = nil
+        if self._v1_only_count and self._v1_only_count > 0 then
+          self._v1_only_count = self._v1_only_count - 1
+        end
       end
     end
   end
@@ -2659,7 +2788,7 @@ function PeerManager:disconnect_peer(p, reason)
   -- retried v2-first forever and outbound slots never reach the
   -- application handshake (see lunarblock h=0 IBD stall 2026-05-27).
   if not p.inbound and p.use_v2 and p.v2_transport and not p.v2_active then
-    self.v1_only_addrs[key] = os.time()
+    self:_mark_v1_only(key, os.time())
   end
 
   -- If this was an established outbound connection, move to tried table
@@ -3083,17 +3212,15 @@ function PeerManager:handle_addr(peer, payload)
       ts = now - 5 * 24 * 60 * 60
     end
     local key = addr.ip .. ":" .. addr.port
-    if not self.known_addresses[key] then
-      self.known_addresses[key] = {
-        ip = addr.ip,
-        port = addr.port,
-        services = addr.services,
-        timestamp = ts,
-        network_id = p2p.NET_ID.IPV4,  -- Legacy addr is always IPv4/IPv6
-        attempts = 0,
-        last_try = 0,
-      }
-    end
+    self:_store_known_address(key, {
+      ip = addr.ip,
+      port = addr.port,
+      services = addr.services,
+      timestamp = ts,
+      network_id = p2p.NET_ID.IPV4,  -- Legacy addr is always IPv4/IPv6
+      attempts = 0,
+      last_try = 0,
+    })
     -- Add to address manager new table with source tracking
     self:_add_to_new(addr.ip, addr.port, addr.services, ts, src_ip)
     ::continue::
@@ -3131,19 +3258,17 @@ function PeerManager:handle_addrv2(peer, payload)
     local addr_key = addr.addr_str or addr.ip
     if addr_key then
       local key = addr_key .. ":" .. addr.port
-      if not self.known_addresses[key] then
-        self.known_addresses[key] = {
-          ip = addr.ip,                    -- May be nil for TOR/I2P/CJDNS
-          addr_str = addr.addr_str,        -- Full address string
-          addr_bytes = addr.addr_bytes,    -- Raw address bytes
-          port = addr.port,
-          services = addr.services,
-          timestamp = ts,
-          network_id = addr.network_id,
-          attempts = 0,
-          last_try = 0,
-        }
-      end
+      self:_store_known_address(key, {
+        ip = addr.ip,                    -- May be nil for TOR/I2P/CJDNS
+        addr_str = addr.addr_str,        -- Full address string
+        addr_bytes = addr.addr_bytes,    -- Raw address bytes
+        port = addr.port,
+        services = addr.services,
+        timestamp = ts,
+        network_id = addr.network_id,
+        attempts = 0,
+        last_try = 0,
+      })
       -- Only IP entries go to the bucketed addrman (routability was checked
       -- above); overlay addresses (Tor/I2P/CJDNS) carry no ip here.
       if addr.ip then
@@ -3704,15 +3829,18 @@ function PeerManager:tick()
     end
   end
 
-  -- Periodic addrman dump every 900s (15 min).  Mirrors Core's
-  -- CConnman::DumpAddresses() / DUMP_PEERS_INTERVAL so a crash/kill (no clean
-  -- stop()) still leaves a recent peers.dat to restore on the next boot.
+  -- Periodic addrman dump and expired-state cleanup every 900s (15 min).
+  -- Mirrors Core's CConnman::DumpAddresses() / DUMP_PEERS_INTERVAL so a
+  -- crash/kill still leaves a recent peers.dat, while sweeping expired bans
+  -- and v1_only_addrs markers so neither table grows with uptime.
   do
     local now_s = os.time()
     if not self._last_addrman_save
         or (now_s - self._last_addrman_save) >= 900 then
       self._last_addrman_save = now_s
       self:_save_addrman()
+      self:cleanup_v1_only_addrs(now_s)
+      self:clear_expired_bans()
     end
   end
 
@@ -4470,10 +4598,15 @@ function PeerManager:_process_trickle()
         end
 
         -- Move the unsent tail to the front in one pass (table.remove(queue, 1)
-        -- per entry was O(queue) each).
+        -- per entry was O(queue) each). When fully drained, drop the backing
+        -- array so a transient tx-relay burst does not pin peak array storage.
         local consumed = i - 1
-        for j = 1, n - consumed do queue[j] = queue[j + consumed] end
-        for j = n - consumed + 1, n do queue[j] = nil end
+        if consumed >= n then
+          trickle.inv_queue = {}
+        else
+          for j = 1, n - consumed do queue[j] = queue[j + consumed] end
+          for j = n - consumed + 1, n do queue[j] = nil end
+        end
       end
     end
   end

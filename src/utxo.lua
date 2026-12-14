@@ -2063,11 +2063,11 @@ end
 local ChainState = {}
 ChainState.__index = ChainState
 
-function M.new_chain_state(storage, network)
+function M.new_chain_state(storage, network, opts)
   local self = setmetatable({}, ChainState)
   self.storage = storage
   self.network = network or consensus.networks.mainnet
-  self.coin_view = M.new_coin_view(storage)
+  self.coin_view = M.new_coin_view(storage, opts)
   self.tip_hash = nil
   self.tip_height = -1
   -- Optional block pruner (lunarblock.prune).  nil ⇒ archive node (pruning

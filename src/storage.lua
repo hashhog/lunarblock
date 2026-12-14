@@ -23,6 +23,7 @@ ffi.cdef[[
   void rocksdb_options_set_create_if_missing(rocksdb_options_t* options, unsigned char v);
   void rocksdb_options_set_max_open_files(rocksdb_options_t* options, int n);
   void rocksdb_options_set_write_buffer_size(rocksdb_options_t* options, size_t s);
+  void rocksdb_options_set_db_write_buffer_size(rocksdb_options_t* options, size_t s);
   void rocksdb_options_set_max_write_buffer_number(rocksdb_options_t* options, int n);
   void rocksdb_options_set_compression(rocksdb_options_t* options, int t);
   /* Leveled-compaction tuning (used to relieve the AssumeUTXO snapshot-import
@@ -49,6 +50,18 @@ ffi.cdef[[
   void rocksdb_block_based_options_set_block_size(
     rocksdb_block_based_table_options_t* options,
     size_t block_size
+  );
+  void rocksdb_block_based_options_set_cache_index_and_filter_blocks(
+    rocksdb_block_based_table_options_t* options,
+    unsigned char v
+  );
+  void rocksdb_block_based_options_set_cache_index_and_filter_blocks_with_high_priority(
+    rocksdb_block_based_table_options_t* options,
+    unsigned char v
+  );
+  void rocksdb_block_based_options_set_pin_l0_filter_and_index_blocks_in_cache(
+    rocksdb_block_based_table_options_t* options,
+    unsigned char v
   );
 
   /* Cache */
@@ -675,6 +688,14 @@ function M.open(path, cache_size_mb, open_opts)
   local wal_enabled = M.wal_enabled_default
   if open_opts.wal ~= nil then wal_enabled = open_opts.wal and true or false end
   local errptr = ffi.new("char*[1]")
+  local cache_size = cache_size_mb * 1024 * 1024
+  -- Cap total memtable bytes across ALL 12 column families so steady-state
+  -- RSS cannot drift by 12 * max_write_buffer_number * write_buffer_size.
+  local db_write_buffer_bytes = math.max(
+    64 * 1024 * 1024,
+    math.min(256 * 1024 * 1024, math.floor(cache_size / 2))
+  )
+  local cf_write_buffer_bytes = math.min(64 * 1024 * 1024, math.floor(db_write_buffer_bytes / 2))
 
   -- Every CF gets the same engine options; the blocks CF additionally stores
   -- its values in blob files (see blocks_options below).  Built by a
@@ -684,7 +705,8 @@ function M.open(path, cache_size_mb, open_opts)
     librocksdb.rocksdb_options_set_create_if_missing(options, 1)
     librocksdb.rocksdb_options_set_create_missing_column_families(options, 1)
     librocksdb.rocksdb_options_set_max_open_files(options, 1000)
-    librocksdb.rocksdb_options_set_write_buffer_size(options, 256 * 1024 * 1024)  -- 256MB
+    librocksdb.rocksdb_options_set_write_buffer_size(options, cf_write_buffer_bytes)
+    librocksdb.rocksdb_options_set_db_write_buffer_size(options, db_write_buffer_bytes)
     librocksdb.rocksdb_options_set_max_write_buffer_number(options, 4)
     -- Snappy compression (RocksDB type 1).
     --
@@ -780,13 +802,18 @@ function M.open(path, cache_size_mb, open_opts)
   end
 
   -- Create LRU block cache
-  local cache_size = cache_size_mb * 1024 * 1024
   local cache = librocksdb.rocksdb_cache_create_lru(cache_size)
 
   -- Create block-based table options
   local table_options = librocksdb.rocksdb_block_based_options_create()
   librocksdb.rocksdb_block_based_options_set_block_cache(table_options, cache)
   librocksdb.rocksdb_block_based_options_set_block_size(table_options, 16 * 1024)  -- 16KB
+  -- Account SST index and bloom-filter blocks inside the bounded LRU block
+  -- cache (with high priority and L0 pinned) instead of letting table readers
+  -- accumulate uncharged native heap outside --dbcache.
+  librocksdb.rocksdb_block_based_options_set_cache_index_and_filter_blocks(table_options, 1)
+  librocksdb.rocksdb_block_based_options_set_cache_index_and_filter_blocks_with_high_priority(table_options, 1)
+  librocksdb.rocksdb_block_based_options_set_pin_l0_filter_and_index_blocks_in_cache(table_options, 1)
   -- Full bloom filters, 10 bits/key (~1% false positives).  Without a filter
   -- policy (filter_policy=nullptr, observed in the OPTIONS file of the live
   -- 650000->675000 range slice) a Get for a key that is NOT in an SST must
@@ -957,6 +984,12 @@ function M.open(path, cache_size_mb, open_opts)
     -- chainstate coins-DB cache budget (Core's
     -- Chainstate::m_coinsdb_cache_size_bytes), surfaced by getchainstates.
     _block_cache_bytes = cache_size,
+    _cache_index_and_filter_blocks = true,
+    _db_write_buffer_bytes = db_write_buffer_bytes,
+    _cf_write_buffer_bytes = cf_write_buffer_bytes,
+    _open_iters = {},
+    _next_iter_id = 0,
+    _closing = false,
     _read_opts = read_opts,
     _write_opts = write_opts,
     _write_opts_sync = write_opts_sync,
@@ -1158,7 +1191,7 @@ function M.open(path, cache_size_mb, open_opts)
 
   -- Create a write batch
   function dbobj.batch()
-    local wb = librocksdb.rocksdb_writebatch_create()
+    local wb = ffi.gc(librocksdb.rocksdb_writebatch_create(), librocksdb.rocksdb_writebatch_destroy)
     local batch = { _wb = wb }
 
     function batch.put(cf, key, value)
@@ -1196,8 +1229,10 @@ function M.open(path, cache_size_mb, open_opts)
 
     function batch.destroy()
       if batch._wb ~= nil then
-        librocksdb.rocksdb_writebatch_destroy(batch._wb)
+        local ptr = batch._wb
         batch._wb = nil
+        ffi.gc(ptr, nil)
+        librocksdb.rocksdb_writebatch_destroy(ptr)
       end
     end
 
@@ -1206,12 +1241,29 @@ function M.open(path, cache_size_mb, open_opts)
 
   -- Create an iterator for a column family
   function dbobj.iterator(cf)
+    if dbobj._db == nil or dbobj._closing then
+      error("Database is closed")
+    end
     local handle = dbobj._handles[cf]
     if not handle then
       error("Unknown column family: " .. tostring(cf))
     end
+    dbobj._next_iter_id = dbobj._next_iter_id + 1
+    local iter_id = dbobj._next_iter_id
     local it = librocksdb.rocksdb_create_iterator_cf(dbobj._db, dbobj._read_opts, handle)
     local iter = { _it = it }
+    -- Track raw iterator addresses in a non-weak table (without pinning `iter`
+    -- or `it` for GC) so dbobj.close() can still destroy any iterator that
+    -- incremental GC unmarked and queued for GCSfinalize before close().
+    -- Setting dbobj._closing before teardown guarantees deferred ffi.gc
+    -- finalizers become safe no-ops after dbobj.close().
+    dbobj._open_iters[iter_id] = ffi.cast("uintptr_t", it)
+    ffi.gc(it, function(ptr)
+      if not dbobj._closing and dbobj._db ~= nil and dbobj._open_iters[iter_id] ~= nil then
+        dbobj._open_iters[iter_id] = nil
+        librocksdb.rocksdb_iter_destroy(ptr)
+      end
+    end)
 
     function iter.seek(key)
       librocksdb.rocksdb_iter_seek(iter._it, key, #key)
@@ -1253,8 +1305,16 @@ function M.open(path, cache_size_mb, open_opts)
 
     function iter.destroy()
       if iter._it ~= nil then
-        librocksdb.rocksdb_iter_destroy(iter._it)
+        local ptr = iter._it
         iter._it = nil
+        ffi.gc(ptr, nil)
+        if dbobj._open_iters[iter_id] ~= nil then
+          dbobj._open_iters[iter_id] = nil
+          librocksdb.rocksdb_iter_destroy(ptr)
+          if not dbobj._closing and next(dbobj._open_iters) == nil then
+            dbobj._open_iters = {}
+          end
+        end
       end
     end
 
@@ -1269,10 +1329,11 @@ function M.open(path, cache_size_mb, open_opts)
 
   -- Close the database
   function dbobj.close()
+    if dbobj._db == nil then return end
     -- Checkpoint mode: memtables hold everything since the last flush; make
     -- it durable before closing (RocksDB would also flush unpersisted data on
     -- close, but do it explicitly and surface errors).
-    if not dbobj.wal_enabled and dbobj._db ~= nil then
+    if not dbobj.wal_enabled then
       local ok, err = pcall(flush_all, true)
       if not ok then
         io.stderr:write("storage.close: final flush failed: " .. tostring(err) .. "\n")
@@ -1280,6 +1341,17 @@ function M.open(path, cache_size_mb, open_opts)
         -- state is still a consistent earlier one).  Core: a failed final
         -- FlushStateToDisk is a fatal error -> non-zero exit.
         fault.latch("final chainstate flush failed at shutdown: " .. tostring(err))
+      end
+    end
+    -- Mark closing before tearing down iterators so any ffi.gc finalizer
+    -- triggered during teardown or after rocksdb_close() is a safe no-op.
+    dbobj._closing = true
+    if dbobj._open_iters then
+      local id, raw_addr = next(dbobj._open_iters)
+      while id ~= nil do
+        dbobj._open_iters[id] = nil
+        librocksdb.rocksdb_iter_destroy(ffi.cast("rocksdb_iterator_t*", raw_addr))
+        id, raw_addr = next(dbobj._open_iters)
       end
     end
     -- Destroy column family handles
